@@ -45,13 +45,21 @@ SELECT 'request_ride y request_ride_with_proof guardan la distancia',
 
 -- 2) ESTADO POR CIUDAD --------------------------------------------------
 SELECT z.name AS ciudad,
-       (SELECT count(*) FROM public.osm_ways w WHERE w.zone_id = z.id) AS tramos_red,
-       to_regclass('public.osm_ways_vertices_pgr') IS NOT NULL AS hay_tabla_nodos,
+       (SELECT count(*) FROM public.osm_ways w WHERE w.zone_id = z.id) AS vias_osm,
+       (SELECT count(*) FROM public.osm_ways_noded w WHERE w.zone_id = z.id) AS tramos_nodeados,
+       to_regclass('public.osm_ways_noded_vertices_pgr') IS NOT NULL AS hay_tabla_nodos,
        (SELECT count(*) FROM public.barrios b WHERE b.zone_id = z.id AND b.is_active) AS barrios,
        (SELECT count(*) FROM public.city_fares cf WHERE cf.zone_id = z.id) AS filas_tarifa
 FROM public.zones z
 WHERE z.zone_type = 'cobertura_general'
 ORDER BY z.name;
+
+-- Conectividad de la red (debe dar 1 componente conexa; si no, hay pedazos aislados)
+SELECT 'componentes conexas de la red' AS control,
+       (SELECT count(DISTINCT component) FROM pgr_connectedComponents(
+          format($w$SELECT id, source, target, cost, reverse_cost FROM public.osm_ways_noded WHERE zone_id = %L$w$,
+                 (SELECT id FROM public.zones WHERE name = 'Socopó'))
+       )) AS valor;
 
 -- Configuración de distancia de Socopó
 SELECT cf.category, cf.base_fare_usd, cf.included_km, cf.price_per_km_usd, cf.is_active
@@ -60,54 +68,34 @@ JOIN public.zones z ON z.id = cf.zone_id
 WHERE z.name = 'Socopó'
 ORDER BY cf.category;
 
--- 3) PRUEBA DE RUTA REAL CON UN GRAFO SINTÉTICO (no deja datos) --------
--- Inserta 2 tramos falsos (1.70 km en total), verifica pgRouting y
--- calculate_fare, y deshace todo con ROLLBACK.
-BEGIN;
-
-CREATE TABLE IF NOT EXISTS public.osm_ways_vertices_pgr (
-  id bigint PRIMARY KEY, cnt integer, chk integer, ein integer, eout integer,
-  the_geom geometry(Point,4326)
-);
-
-INSERT INTO public.osm_ways_vertices_pgr (id, the_geom) VALUES
- (9000001, ST_SetSRID(ST_MakePoint(-70.8182177, 8.2347189), 4326)),
- (9000002, ST_SetSRID(ST_MakePoint(-70.8100000, 8.2347189), 4326)),
- (9000003, ST_SetSRID(ST_MakePoint(-70.8100000, 8.2420000), 4326));
-
-INSERT INTO public.osm_ways (osm_id, name, highway, oneway, length_m, cost, reverse_cost, zone_id, the_geom, source, target)
-SELECT 9000001, 'test A-B', 'residential', 'no', 904.0, 0.904, 0.904, z.id,
-       ST_SetSRID(ST_MakeLine(ST_MakePoint(-70.8182177, 8.2347189), ST_MakePoint(-70.8100000, 8.2347189)), 4326),
-       9000001, 9000002
-FROM public.zones z WHERE z.name = 'Socopó';
-
-INSERT INTO public.osm_ways (osm_id, name, highway, oneway, length_m, cost, reverse_cost, zone_id, the_geom, source, target)
-SELECT 9000002, 'test B-C', 'residential', 'no', 798.0, 0.798, 0.798, z.id,
-       ST_SetSRID(ST_MakeLine(ST_MakePoint(-70.8100000, 8.2347189), ST_MakePoint(-70.8100000, 8.2420000)), 4326),
-       9000002, 9000003
-FROM public.zones z WHERE z.name = 'Socopó';
-
-UPDATE public.city_fares SET included_km = 1
- WHERE category = 'moto_basica'
-   AND zone_id = (SELECT id FROM public.zones WHERE name = 'Socopó');
-
-SELECT 'ruta A->C (esperado 1.70, source route)' AS caso,
-       public._distance_km(8.2347189, -70.8182177, 8.2420000, -70.8100000,
-         (SELECT id FROM public.zones WHERE name = 'Socopó'))::text AS resultado
+-- 3) PRUEBA CON DATOS REALES (solo lectura) ---------------------------
+-- Con la red de Socopó cargada debe salir `source: route`. Si sale
+-- `fallback`, la red no está cargada (o el punto quedó lejos de la red).
+SELECT 'RS-065046 ruta (esperado ~5.9-6.2 km, source route)' AS caso,
+       public.get_route_distance(8.1886270, -70.8441521, 8.2257854, -70.8130116)::text AS resultado
 UNION ALL
-SELECT 'calculate_fare (esperado extra 0.50 y total 2.00)',
-       public.calculate_fare(8.2347189, -70.8182177, 8.2420000, -70.8100000, 'moto_basica')::text
+SELECT 'Centro -> Santa Rosa moto (1.8 km < 4 km => extra 0, total 1.50)',
+       jsonb_build_object('km', f->>'distance_km', 'source', f->>'distance_source',
+                          'extra', f->>'distance_extra_usd', 'total', f->>'total_fare')::text
+FROM (SELECT public.calculate_fare(8.2347189, -70.8182177, 8.2342820, -70.8061410, 'moto_basica') AS f) x
 UNION ALL
-SELECT 'get_route_distance (esperado 1.70, route)',
-       public.get_route_distance(8.2347189, -70.8182177, 8.2420000, -70.8100000)::text;
+SELECT 'RS-065046 moto_basica (1.50 base + 1.00 Batatuy + extra)',
+       jsonb_build_object('km', f->>'distance_km', 'source', f->>'distance_source',
+                          'extra', f->>'distance_extra_usd', 'total', f->>'total_fare')::text
+FROM (SELECT public.calculate_fare(8.1886270, -70.8441521, 8.2257854, -70.8130116, 'moto_basica') AS f) x
+UNION ALL
+SELECT 'RS-065046 carro (0 $/km => extra 0)',
+       jsonb_build_object('km', f->>'distance_km', 'precio_km', f->>'price_per_km_usd',
+                          'extra', f->>'distance_extra_usd', 'total', f->>'total_fare')::text
+FROM (SELECT public.calculate_fare(8.1886270, -70.8441521, 8.2257854, -70.8130116, 'carro') AS f) x;
 
-ROLLBACK;
-
--- 4) SIN RED VIAL: debe fallar (probar con claims de super_admin) ------
+-- 4) SIN RED VIAL: la RPC de configuración debe fallar ----------------
+-- (probar con claims de super_admin; hoy Socopó YA tiene red, así que
+--  esto aplica a una ciudad sin red, p.ej. Mérida)
 -- BEGIN;
 -- SELECT set_config('request.jwt.claims',
 --   json_build_object('sub', (SELECT id FROM public.profiles WHERE role='super_admin' LIMIT 1), 'role','authenticated')::text, true);
 -- SELECT public.admin_set_city_distance_fare(
---   (SELECT id FROM public.zones WHERE name='Socopó'), 'moto_basica', 4, 0.75);
+--   (SELECT id FROM public.zones WHERE name='Mérida'), 'moto_basica', 4, 0.75);
 -- -- => ERROR: Esta ciudad aun no tiene la red vial cargada...
 -- ROLLBACK;

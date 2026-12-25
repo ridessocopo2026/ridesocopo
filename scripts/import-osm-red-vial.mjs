@@ -252,32 +252,100 @@ DELETE FROM public.osm_ways
     await sql(clip)
   }
 
-  // 5. Topología + seguridad de la tabla de nodos
-  console.log('→ pgr_createTopology (puede tardar unos segundos)...')
-  await sql(
-    `SELECT public.pgr_createTopology('public.osm_ways', 0.00001, 'the_geom', 'id', 'source', 'target', 'true', true);`
-  )
-
+  // 5. Red NODEADA + topología + seguridad (en UNA transacción)
+  //    pgr_createTopology solo conecta los EXTREMOS de cada vía; en OSM
+  //    muchos cruces caen a MITAD de vía, así que sin nodear el grafo queda
+  //    partido y no se encuentra ninguna ruta. pgr_nodeNetwork parte las
+  //    vías en los cruces; se rutea sobre `osm_ways_noded`.
+  console.log('→ pgr_nodeNetwork + topología de la red nodeada...')
   await sql(`
+DROP TABLE IF EXISTS public.osm_ways_noded_vertices_pgr;
+DROP TABLE IF EXISTS public.osm_ways_noded;
+
+SELECT public.pgr_nodeNetwork('public.osm_ways', 0.00001, 'id', 'the_geom', 'noded');
+
+ALTER TABLE public.osm_ways_noded
+  ADD COLUMN IF NOT EXISTS zone_id uuid,
+  ADD COLUMN IF NOT EXISTS name text,
+  ADD COLUMN IF NOT EXISTS highway text,
+  ADD COLUMN IF NOT EXISTS oneway text,
+  ADD COLUMN IF NOT EXISTS length_m numeric(12,2),
+  ADD COLUMN IF NOT EXISTS cost numeric(12,4),
+  ADD COLUMN IF NOT EXISTS reverse_cost numeric(12,4);
+
+UPDATE public.osm_ways_noded n
+   SET zone_id = w.zone_id,
+       name = w.name,
+       highway = w.highway,
+       oneway = w.oneway
+  FROM public.osm_ways w
+ WHERE w.id = n.old_id;
+
+-- cost = km del tramo (para pgr_dijkstraCost); sentido único => -1
+UPDATE public.osm_ways_noded
+   SET length_m = ST_Length(the_geom::geography),
+       cost = CASE WHEN lower(COALESCE(oneway, 'no')) = '-1'
+                   THEN -1
+                   ELSE ROUND((ST_Length(the_geom::geography) / 1000)::numeric, 4) END,
+       reverse_cost = CASE WHEN lower(COALESCE(oneway, 'no')) IN ('yes', 'true', '1')
+                           THEN -1
+                           ELSE ROUND((ST_Length(the_geom::geography) / 1000)::numeric, 4) END;
+
+SELECT public.pgr_createTopology('public.osm_ways_noded', 0.00001, 'the_geom', 'id', 'source', 'target', 'true', true);
+
+CREATE INDEX IF NOT EXISTS osm_ways_noded_geom_gix ON public.osm_ways_noded USING GIST (the_geom);
+CREATE INDEX IF NOT EXISTS osm_ways_noded_source_idx ON public.osm_ways_noded (source);
+CREATE INDEX IF NOT EXISTS osm_ways_noded_target_idx ON public.osm_ways_noded (target);
+CREATE INDEX IF NOT EXISTS osm_ways_noded_zone_idx ON public.osm_ways_noded (zone_id);
+CREATE INDEX IF NOT EXISTS osm_ways_noded_vertices_geom_gix ON public.osm_ways_noded_vertices_pgr USING GIST (the_geom);
+CREATE INDEX IF NOT EXISTS osm_ways_vertices_geom_gix ON public.osm_ways_vertices_pgr USING GIST (the_geom);
+
+-- Seguridad: red interna, solo la leen funciones SECURITY DEFINER
+ALTER TABLE public.osm_ways ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.osm_ways_vertices_pgr ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.osm_ways_noded ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.osm_ways_noded_vertices_pgr ENABLE ROW LEVEL SECURITY;
+
 REVOKE ALL ON TABLE public.osm_ways_vertices_pgr FROM anon, authenticated;
 REVOKE ALL ON TABLE public.osm_ways_vertices_pgr FROM PUBLIC;
+REVOKE ALL ON TABLE public.osm_ways_noded FROM anon, authenticated;
+REVOKE ALL ON TABLE public.osm_ways_noded FROM PUBLIC;
+REVOKE ALL ON TABLE public.osm_ways_noded_vertices_pgr FROM anon, authenticated;
+REVOKE ALL ON TABLE public.osm_ways_noded_vertices_pgr FROM PUBLIC;
+
 GRANT SELECT ON TABLE public.osm_ways_vertices_pgr TO service_role;
-CREATE INDEX IF NOT EXISTS osm_ways_vertices_geom_gix ON public.osm_ways_vertices_pgr USING GIST (the_geom);
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.osm_ways_noded TO service_role;
+GRANT SELECT ON TABLE public.osm_ways_noded_vertices_pgr TO service_role;
+
 ANALYZE public.osm_ways;
 ANALYZE public.osm_ways_vertices_pgr;
+ANALYZE public.osm_ways_noded;
+ANALYZE public.osm_ways_noded_vertices_pgr;
 `)
 
   // 6. Reporte
   const stats = await sql(`
-    SELECT (SELECT count(*) FROM public.osm_ways WHERE zone_id = ${q(zone.id)}) AS tramos,
-           (SELECT count(*) FROM public.osm_ways WHERE zone_id = ${q(zone.id)} AND source IS NULL) AS sin_nodo,
-           (SELECT count(*) FROM public.osm_ways_vertices_pgr) AS nodos,
+    SELECT (SELECT count(*) FROM public.osm_ways WHERE zone_id = ${q(zone.id)}) AS vias_osm,
+           (SELECT count(*) FROM public.osm_ways_noded WHERE zone_id = ${q(zone.id)}) AS tramos_nodeados,
+           (SELECT count(*) FROM public.osm_ways_noded WHERE zone_id = ${q(zone.id)} AND source IS NULL) AS sin_nodo,
+           (SELECT count(*) FROM public.osm_ways_noded_vertices_pgr) AS nodos,
+           (SELECT count(DISTINCT component) FROM pgr_connectedComponents(
+              format($w$SELECT id, source, target, cost, reverse_cost FROM public.osm_ways_noded WHERE zone_id = %L$w$, ${q(zone.id)})
+            )) AS componentes_conexas,
+           (SELECT max(n) FROM (
+              SELECT count(*) AS n FROM pgr_connectedComponents(
+                format($w$SELECT id, source, target, cost, reverse_cost FROM public.osm_ways_noded WHERE zone_id = %L$w$, ${q(zone.id)})
+              ) GROUP BY component
+            ) x) AS comp_mas_grande,
            pg_size_pretty(pg_total_relation_size('public.osm_ways'::regclass)) AS tam_osm_ways,
-           pg_size_pretty(pg_total_relation_size('public.osm_ways_vertices_pgr'::regclass)) AS tam_nodos;
+           pg_size_pretty(pg_total_relation_size('public.osm_ways_noded'::regclass)) AS tam_noded,
+           pg_size_pretty(pg_total_relation_size('public.osm_ways_noded_vertices_pgr'::regclass)) AS tam_nodos;
   `)
   console.log('\n📊 RED VIAL CARGADA')
   console.log(JSON.stringify(stats, null, 2))
+  console.log(
+    '\n   (componentes_conexas = 1 es lo ideal: toda la red conectada. Si es > 1, los pedazos aislados no rutean y caen a distancia aproximada.)'
+  )
 
   const farBarrios = await sql(`
     SELECT b.name AS barrio,
@@ -288,7 +356,7 @@ ANALYZE public.osm_ways_vertices_pgr;
     FROM public.barrios b
     CROSS JOIN LATERAL (
       SELECT w.the_geom
-      FROM public.osm_ways w
+      FROM public.osm_ways_noded w
       WHERE w.zone_id = ${q(zone.id)}
       ORDER BY w.the_geom <-> ST_SetSRID(ST_MakePoint(b.lng, b.lat), 4326)
       LIMIT 1

@@ -38,9 +38,10 @@ recibe un aviso claro en el panel. La aproximación solo sirve para mostrar.
 
 | Pieza | Qué hace |
 |---|---|
-| `public.osm_ways` (mig. 143) | Grafo: una fila por tramo de calle. `cost` = km del tramo, `reverse_cost` = -1 si la vía es de un solo sentido, `zone_id` = ciudad dueña del tramo. RLS activo sin políticas, `REVOKE` a `anon`/`authenticated`. |
-| `public.osm_ways_vertices_pgr` | Nodos del grafo. La crea `pgr_createTopology` en el **import** (no en la migración) y el script le pone RLS, permisos cerrados + índice GIST. |
-| `public._distance_km(...)` (mig. 144, guard en 145) | Interna. Devuelve `{distance_km, source}`. Busca el nodo más cercano al origen y al destino, corre `pgr_dijkstraCost` filtrando `zone_id`, o devuelve `fallback`. **No se expone a la app.** |
+| `public.osm_ways` (mig. 143) | Calles OSM tal cual se descargan: una fila por vía. `cost` = km del tramo, `reverse_cost` = -1 si la vía es de un solo sentido, `zone_id` = ciudad dueña del tramo. RLS activo sin políticas, `REVOKE` a `anon`/`authenticated`. |
+| `public.osm_ways_noded` (mig. 148) | **La red que se usa para rutear.** `pgr_nodeNetwork` parte cada vía en los cruces (en OSM muchos cruces caen a mitad de vía y `pgr_createTopology` solo une extremos). El import le añade `zone_id`, `length_m`, `cost` y `reverse_cost` (km) y le corre `pgr_createTopology`. |
+| `public.osm_ways_noded_vertices_pgr` | Nodos de la red nodeada (los crea `pgr_createTopology` en el import). |
+| `public._distance_km(...)` (mig. 144/145; red nodeada en 148) | Interna. Devuelve `{distance_km, source}`. Busca el nodo más cercano al origen y al destino, corre `pgr_dijkstraCost` filtrando `zone_id` sobre **`osm_ways_noded`**, o devuelve `fallback`. **No se expone a la app.** |
 | `public.calculate_fare(...)` (mig. 144) | Misma firma y mismo JSON de antes + `distance_km`, `distance_extra_usd`, `included_km`, `price_per_km_usd`, `distance_source`. |
 | `public.city_fares` (mig. 144) | `base_fare_usd` ahora **NULLABLE** (NULL = usa la base global), `included_km` (default 4) y `price_per_km_usd` (default 0). |
 | `public.rides` (mig. 144) | `distance_km numeric(6,2)` NULL (viajes viejos) y `distance_charge_usd numeric(10,2) NOT NULL DEFAULT 0`. |
@@ -79,19 +80,28 @@ Acciones nuevas: `SET_CITY_FARE`, `SET_CITY_DISTANCE_FARE`, `CITY_FARE_DIRECT_WR
 | `included_km`/`price_per_km_usd` con **checks 0..100** | Coherente con la validación de la RPC (defensa en profundidad). |
 | **`DROP`+`CREATE`** de `get_city_categories` / `get_city_fare_matrix` | Cambian columnas de salida (`RETURNS TABLE`) ⇒ no se puede `CREATE OR REPLACE`; hay que re-`GRANT` (incluido `anon` en `get_city_categories`). |
 | Redondeo **hacia arriba a 0.25** | Pedido de negocio. Implementado igual en SQL (`CEIL(... / 0.25) * 0.25`) y en `src/lib/fare.ts`, con `-1e-9` para evitar saltos por coma flotante en múltiplos exactos. |
+| **Nodear la red (`pgr_nodeNetwork`)** (mig. 148) | Al importar Socopó, `pgr_createTopology` dejó el grafo en **397 componentes** (el mayor con 69 nodos): 3457 de 6765 puntos tocan otra vía a mitad, así que no se encontraba ninguna ruta y todo caía a `fallback`. Con `pgr_nodeNetwork`: 745 vías → 2906 tramos, 1823 nodos, **1 sola componente**. |
 
 ---
 
-## 4. Estado actual de la base (importante)
+## 4. Estado actual de la base (25/12/2026)
 
-- **Socopó**: `included_km = 4` en todas las categorías y `price_per_km_usd = 0.50` en
-  `moto_basica` (seed de la migración 144). **La red vial todavía NO está cargada**, así
-  que hoy los viajes usan distancia aproximada y **el extra cobrado es 0**.
+- **Socopó: red vial CARGADA** (import ejecutado con OSM, bbox del polígono de la zona):
+  - 745 vías OSM → **2906 tramos nodeados**, **1823 nodos**, **1 sola componente conexa**.
+  - Tamaño: `osm_ways` 1,0 MB + `osm_ways_noded` 4,3 MB + nodos 0,4 MB ≈ **5,7 MB**.
+  - Todos los barrios activos quedan a <500 m de la red (ninguno en fallback).
+  - `included_km = 4` en todas las categorías y `price_per_km_usd = 0.50` en `moto_basica`
+    (seed de la migración 144) → **el extra ya se está cobrando** en `moto_basica`.
+  - Validación con el viaje real `RS-065046` (recta 5.35 km): ruta **5.89 km** (`route`) →
+    `1.50 base + 1.00 recargo Batatuy + 1.00 extra = 3.50`.
+    (OSRM daba 6.21 km: pgRouting minimiza **distancia** y OSRM **tiempo**; la diferencia es esperable.)
 - **Mérida**: existe la zona pero tiene **0 barrios, 0 tarifas propias y 0 viajes**; no
   hay red vial. El panel de `CityFares` avisa en rojo y el botón de guardar km/precio queda
   deshabilitado.
-- Al importar la red de Socopó, el 0.50 $/km de `moto_basica` **empieza a cobrarse solo**,
-  sin tocar nada más.
+- `carro` y `camion_mudanza` están en 0 $/km → no cobran extra hasta que el admin los configure.
+
+**Si algún viaje de Socopó cae a `fallback`**: mirar `componentes_conexas` en el reporte del
+import; si es > 1, el pedazo aislado no rutea (y no cobra extra).
 
 ---
 
@@ -111,15 +121,18 @@ lat/lng** (eso ya lo necesita la app para funcionar).
    El script: lee el polígono de la zona → descarga de Overpass las calles rodables del
    bbox (única descarga externa, en tu máquina) → reemplaza atómicamente las filas de esa
    ciudad (si el SQL cabe en 1 consulta; si no, por lotes) → descarta lo que quede fuera
-   del polígono → `pgr_createTopology` → RLS/índice de nodos → `ANALYZE` → **reporte**.
+   del polígono → **`pgr_nodeNetwork`** (parte las vías en los cruces) → enriquece la red
+   nodeada (`zone_id`, `cost`/`reverse_cost` en km, sentido único) → `pgr_createTopology`
+   → índices + RLS → `ANALYZE` → **reporte**.
 
 2. **Leer el reporte**:
-   - `tramos`, `sin_nodo` (debe ser 0), `nodos`, `tam_osm_ways`, `tam_nodos`;
+   - `vias_osm`, `tramos_nodeados`, `sin_nodo` (debe ser 0), `nodos`,
+     **`componentes_conexas` (debe ser 1)** y `comp_mas_grande`, y los tamaños en disco;
    - lista de **barrios a >500 m de la red** (usarían fallback ⇒ sin extra). 0–2 barrios
      rurales es normal; si salen muchos, la cobertura OSM de esa ciudad es pobre: amplía
      el polígono o revisa el bbox;
-   - prueba con `RS-065046` (referencia OSRM **6.21 km**): `source` debe ser `route` y la
-     distancia ≈6.2 km.
+   - prueba con `RS-065046` (Socopó): `source` debe ser `route` y la distancia ≈5.9–6.2 km
+     (referencia OSRM 6.21 km; pgRouting da 5.89 km porque minimiza distancia).
 
 3. **Configurar la tarifa** en Admin → *Precios por ciudad* (`CityFares`): por categoría,
    "Km incluidos" y "$/km extra". Deja `$/km = 0` para no cobrar extra en esa categoría.
@@ -166,6 +179,12 @@ Pruebas ya ejecutadas al implementar (14 nov 2026): pgRouting 1.70 km / 0.90 km 
 sintético; `calculate_fare` 1.50 + 0.50 = 2.00; auditoría 1 fila con usuario; error de red
 faltante; `npm run build` OK.
 
+Import real de Socopó (25/12/2026): 745 vías → 2906 tramos nodeados / 1823 nodos / 1
+componente conexa; `RS-065046` = 5.89 km `route` → `calculate_fare` **3.50**; viaje corto
+(Centro→Santa Rosa 1.79 km) → extra 0; `carro` → extra 0 (0 $/km); Centro→Bum Bum 8.22 km
+→ extra 2.25 (total 6.75); `admin_set_city_distance_fare` guarda y audita; validación de
+rango (150 km) devuelve error.
+
 ---
 
 ## 7. Costos
@@ -196,19 +215,20 @@ Los viajes existentes no se tocan: los viejos quedan con `distance_km NULL` y
 
 ---
 
-## 9. Para el próximo chat (pendientes / ideas)
+## 9. Para el próximo chat (estado y pendientes)
 
-1. **Cargar la red vial de Socopó** (hoy es el único paso que falta para que el extra
-   empiece a cobrarse). Yo no pude hacerlo: mi entorno no llega a Overpass. Es correr dos
-   comandos (ver §5) y revisar el reporte.
-2. **Calibrar** si hace falta: si la ruta real difiere mucho de OSRM, revisar el filtro de
-   `highway` del script (hoy: motorway…service) o la tolerancia de snap (500 m en
-   `_distance_km`, `c_max_snap_m`).
-3. **Barrios en fallback**: el reporte del import los lista. Si son clientes reales,
-   ampliar el polígono o el bbox y re-importar.
-4. **`included_km`/`precio` por categoría**: carro y camion_mudanza de Socopó están en 0 →
-   no cobran extra hasta que el admin los configure.
-5. **Viajes viejos**: si se quiere mostrar la distancia en el historial antiguo habría que
-   calcularla a posteriori (no recomendado: el precio ya está pagado).
+1. **Red vial de Socopó: ya está cargada** (25/12/2026) con el script de §5. Se usó un
+   Personal Access Token temporal que se revocó al terminar; el archivo del token
+   (`.env.token.local`) se borró. **No hay que repetir el import** salvo que se cambie el
+   polígono de la zona o se quieran actualizar calles de OSM (misma orden, misma ciudad).
+2. **Al expandir a otra ciudad**: seguir el checklist de §5. La primera vez que se importa
+   una ciudad, revisar que `componentes_conexas = 1`; si no, avisar (puede requerir más
+   tolerancia o faltan calles en OSM).
+3. **Calibrar** si hace falta: el filtro de `highway` del script (hoy: motorway…service) y
+   la tolerancia de snap (500 m en `_distance_km`, `c_max_snap_m`) son los dos diales.
+4. **`included_km`/`precio` por categoría**: `carro` y `camion_mudanza` de Socopó están en
+   0 $/km → no cobran extra hasta que el admin los configure en *Precios por ciudad*.
+5. **Viajes viejos**: no tienen `distance_km` (NULL) y `distance_charge_usd = 0`; el
+   desglose no muestra la línea. No se recalcula (el precio ya está pagado).
 6. Si se agrega `$` o km al **panel de conductor**, recordar que `rides.distance_charge_usd`
    ya viene en `final_fare_usd` (no sumarlo dos veces).
