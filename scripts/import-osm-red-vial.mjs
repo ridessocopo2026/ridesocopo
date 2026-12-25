@@ -128,7 +128,12 @@ async function fetchOverpass(query) {
       console.log(`→ Overpass: ${url}`)
       const res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          // Overpass exige un User-Agent descriptivo: sin esta cabecera
+          // responde HTTP 406 (comprobado el 25/12/2026).
+          'User-Agent': 'BunRider-Import/1.0 (red vial OSM; ridesocopo)'
+        },
         body: `data=${encodeURIComponent(query)}`
       })
       if (!res.ok) {
