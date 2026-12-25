@@ -335,6 +335,8 @@ export function TripDetailInfo({ ride, incident, currentUserId, showFareBreakdow
           originLabel={ride.origin_barrio_name}
           destinationSurcharge={Number(ride.destination_surcharge_usd)}
           destinationLabel={ride.destination_barrio_name}
+          distanceKm={ride.distance_km ?? null}
+          distanceCharge={Number(ride.distance_charge_usd || 0)}
           discount={Number(ride.discount_usd)}
           couponCode={couponCode}
           commission={showCommission ? Number(ride.commission_usd) : undefined}

@@ -62,7 +62,11 @@ const actionLabels: Record<string, string> = {
   VOID_PHANTOM_REFUND: 'Anulación de reembolso inexistente',
   SEND_BROADCAST: 'Notificación masiva',
   CLEANUP_OLD_DATA: 'Limpieza de datos',
-  SAVE_LEGAL_PAGE: 'Página legal'
+  SAVE_LEGAL_PAGE: 'Página legal',
+  SET_CITY_FARE: 'Tarifa base por ciudad',
+  SET_CITY_DISTANCE_FARE: 'Tarifa por distancia (km y $/km)',
+  CITY_FARE_DIRECT_WRITE: 'Cambio directo de tarifa',
+  MIGRATION_SEED: 'Seed de tarifa (migración)'
 }
 
 // Acciones sensibles (rol/dinero) resaltadas para el admin
@@ -91,7 +95,10 @@ const sensitiveActions = new Set([
   'REVERSE_DRIVER_COMPENSATION',
   'VOID_PHANTOM_REFUND',
   'PROMOTE_SUPER_ADMIN',
-  'SEND_BROADCAST'
+  'SEND_BROADCAST',
+  'SET_CITY_FARE',
+  'SET_CITY_DISTANCE_FARE',
+  'CITY_FARE_DIRECT_WRITE'
 ])
 
 // ============================================================
@@ -153,7 +160,11 @@ const LABELS: Record<string, string> = {
   outbox: 'Cola de push',
   audit_logs: 'Auditoría',
   proofs: 'Comprobantes',
-  entity_id: 'Entidad'
+  entity_id: 'Entidad',
+  category: 'Categoría',
+  operation: 'Operación',
+  included_km: 'Km incluidos',
+  price_per_km_usd: 'Precio por km'
 }
 
 const MONEY_KEYS = new Set([

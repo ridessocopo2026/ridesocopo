@@ -128,6 +128,10 @@ export interface VehicleCategory {
   icon?: string
   is_active: boolean
   created_at: string
+  /** Km incluidos en la base para la ciudad consultada (migración 146) */
+  included_km?: number
+  /** Precio por km extra para la ciudad consultada (migración 146) */
+  price_per_km_usd?: number
 }
 
 export interface Vehicle {
@@ -216,6 +220,10 @@ export interface Ride {
   coupon_id?: string
   discount_usd: number
   final_fare_usd: number
+  /** Km usados para cobrar el viaje (ruta real o aproximada; NULL en viajes antiguos) */
+  distance_km?: number | null
+  /** Extra por distancia cobrado (ya incluido en total_fare_usd / final_fare_usd) */
+  distance_charge_usd?: number
   commission_usd: number
   commission_rate: number
   payment_method: PaymentMethod
@@ -535,6 +543,40 @@ export interface FareCalculation {
   coupon_code?: string | null
   coupon_reason?: string | null
   coupon_message?: string | null
+  /** Km de la ruta (migración 144) */
+  distance_km?: number
+  /** Extra por distancia incluido en total_fare */
+  distance_extra_usd?: number
+  /** Km incluidos en la base para esta ciudad/categoría */
+  included_km?: number
+  /** Precio por km extra para esta ciudad/categoría */
+  price_per_km_usd?: number
+  /**
+   * De dónde salió distance_km:
+   *  'route'    -> ruta real por carretera (pgRouting); es la única que cobra extra
+   *  'fallback' -> aproximación (recta × 1.20); distance_extra_usd = 0
+   */
+  distance_source?: 'route' | 'fallback'
+}
+
+/**
+ * Fila de la tarifa por ciudad (tabla public.city_fares, migración 144).
+ * `base_fare_usd` NULL = se usa la base global de vehicle_categories.
+ */
+export interface CityFare {
+  zone_id: string
+  category: VehicleCategoryType
+  base_fare_usd: number | null
+  included_km: number
+  price_per_km_usd: number
+  is_active: boolean
+  updated_at?: string
+}
+
+/** Respuesta de la RPC get_route_distance (migración 146). */
+export interface RouteDistance {
+  distance_km: number | null
+  source: 'route' | 'fallback' | 'out_of_coverage' | 'invalid'
 }
 
 export interface CouponStats {

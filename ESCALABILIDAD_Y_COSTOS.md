@@ -156,3 +156,24 @@ No se pueden crear ramas en Free. Plan recomendado:
   cambios de RLS son equivalentes en semántica. `rides_archive` y `archive_old_rides` se
   pueden soltar con `DROP` sin afectar `rides`.
 
+---
+
+## 9. Red vial y cobro por distancia (migraciones 143-147)
+
+Ruteo real por carretera **dentro de Postgres** (pgRouting 3.4.1 + tabla `osm_ways`
+importada de OpenStreetMap una vez por ciudad). Documento completo:
+[`DISTANCIA_POR_RUTA.md`](DISTANCIA_POR_RUTA.md).
+
+| Punto | Dato |
+|---|---|
+| Peticiones externas en runtime | **0** (el ruteo es SQL; OSM se descarga una vez en tu máquina con `scripts/import-osm-red-vial.mjs`) |
+| Llamada nueva del cliente | **1** `get_route_distance` por selección de destino (cacheada 10 min en memoria); `calculate_fare` no cambia |
+| Almacenamiento | ~1–5 MB por ciudad pequeña (lo reporta el import) |
+| Config | `city_fares.included_km` (default 4) y `city_fares.price_per_km_usd` (default 0), editables por ciudad y categoría |
+| Auditoría | trigger `trg_audit_city_fares` ⇒ 1 fila por cambio en `audit_logs` (`SET_CITY_FARE`, `SET_CITY_DISTANCE_FARE`, `CITY_FARE_DIRECT_WRITE`) |
+
+**Ojo con el tamaño de BD en Free (500 MB):** cada ciudad nueva suma su red vial. El
+script de import imprime `pg_size_pretty(pg_total_relation_size('public.osm_ways'))` y el
+de nodos; si te acercas al 70 % del límite, revisa §3 y §4 antes de seguir sumando
+ciudades.
+

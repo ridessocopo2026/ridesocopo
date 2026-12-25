@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import { fmt } from '@/lib/format'
+import { fmtKm } from '@/lib/fare'
 
 export interface PriceBreakdownProps {
   baseFare: number
@@ -7,6 +8,10 @@ export interface PriceBreakdownProps {
   originLabel?: string | null
   destinationSurcharge?: number | null
   destinationLabel?: string | null
+  /** Km de la ruta del viaje (migración 144) */
+  distanceKm?: number | null
+  /** Extra por distancia (migración 144) */
+  distanceCharge?: number | null
   discount?: number | null
   couponCode?: string | null
   /** Comision de la plataforma: solo para admin/conductor */
@@ -19,13 +24,14 @@ export interface PriceBreakdownProps {
 /**
  * Desglose de la tarifa de un viaje.
  *
- * Muestra SOLO las lineas que aplican (recargos > 0, cupon > 0) para que el
- * pasajero entienda de donde sale el total. Ejemplo:
+ * Muestra SOLO las lineas que aplican (recargos > 0, recorrido extra > 0,
+ * cupon > 0) para que el pasajero entienda de donde sale el total. Ejemplo:
  *
  *   Tarifa base                              2,00$
  *   Recargo sector de destino (Bumbum)      +3,00$
- *   Subtotal                                 5,00$
- *   Total a pagar                            5,00$
+ *   Recorrido extra (2,21 km)               +1,25$
+ *   Subtotal                                 6,25$
+ *   Total a pagar                            6,25$
  *
  * Se usa en la hoja de pago (ClientHome) y en el detalle del viaje
  * (TripDetailInfo) para que ambos muestren exactamente lo mismo.
@@ -36,6 +42,8 @@ export function PriceBreakdown({
   originLabel,
   destinationSurcharge,
   destinationLabel,
+  distanceKm,
+  distanceCharge,
   discount,
   couponCode,
   commission,
@@ -45,8 +53,10 @@ export function PriceBreakdown({
 }: PriceBreakdownProps) {
   const origin = Number(originSurcharge || 0)
   const destination = Number(destinationSurcharge || 0)
+  const distance = Number(distanceCharge || 0)
+  const km = Number(distanceKm || 0)
   const coupon = Number(discount || 0)
-  const hasSurcharges = origin > 0 || destination > 0
+  const hasExtras = origin > 0 || destination > 0 || distance > 0
 
   const row = (label: ReactNode, value: string, valueClass = 'text-surface-700') => (
     <div className="flex justify-between gap-3">
@@ -73,10 +83,17 @@ export function PriceBreakdown({
           'text-accent-700'
         )}
 
-      {hasSurcharges && (
+      {distance > 0 &&
+        row(
+          <>Recorrido extra ({fmtKm(km)})</>,
+          `+${fmt(distance)}`,
+          'text-accent-700'
+        )}
+
+      {hasExtras && (
         <div className="flex justify-between gap-3 pt-2 border-t border-surface-100">
           <span className="text-surface-600">Subtotal</span>
-          <span className="font-semibold text-surface-800">{fmt(baseFare + origin + destination)}</span>
+          <span className="font-semibold text-surface-800">{fmt(baseFare + origin + destination + distance)}</span>
         </div>
       )}
 

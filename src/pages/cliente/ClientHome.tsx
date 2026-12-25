@@ -11,6 +11,7 @@ import { CityRequiredModal } from '@/components/ui/CityRequiredModal'
 import { supabase } from '@/lib/supabase'
 import { getActiveCities } from '@/lib/cities'
 import { fmt, fmtBs, usdToBs } from '@/lib/format'
+import { distanceExtraUsd, fmtKm } from '@/lib/fare'
 import { getExchangeRate, peekExchangeRate } from '@/lib/exchangeRate'
 import { PriceBreakdown } from '@/components/ride/PriceBreakdown'
 import { uploadImageToStorage } from '@/lib/uploadImage'
@@ -22,7 +23,7 @@ import { CashPaymentPicker } from '@/components/ride/CashPaymentPicker'
 import { isPointInGeoJson, nearestBarrio, distanceMeters } from '@/lib/geo'
 import { useAuth } from '@/contexts/AuthContext'
 import { ErrorMessage } from '@/components/ui/ErrorMessage'
-import type { Banner, FavoritePlace, VehicleCategory, VehicleCategoryType, FareCalculation, Barrio, PaymentMethodConfig, PaymentMethodField, Ride } from '@/types/database'
+import type { Banner, FavoritePlace, VehicleCategory, VehicleCategoryType, FareCalculation, Barrio, PaymentMethodConfig, PaymentMethodField, Ride, RouteDistance } from '@/types/database'
 
 const SOCOPO_CENTER: [number, number] = [8.23293, -70.82228]
 
@@ -96,6 +97,12 @@ function writeCitiesCache(list: CityInfo[]): void {
 const fareCache = new Map<string, { ts: number; data: FareCalculation }>()
 const FARE_TTL_MS = 45_000
 
+// Cache de la distancia de ruta (RPC get_route_distance): 1 llamada por
+// destino y se reutiliza mientras el usuario prueba vehículos. La red vial
+// casi no cambia, por eso el TTL es largo (10 min).
+const routeCache = new Map<string, { ts: number; data: RouteDistance }>()
+const ROUTE_TTL_MS = 10 * 60_000
+
 export function ClientHome() {
   const [origin, setOrigin] = useState<{ lat: number; lng: number } | null>(null)
   const [inCoverage, setInCoverage] = useState(false)
@@ -135,6 +142,10 @@ export function ClientHome() {
   const [favorites, setFavorites] = useState<FavoritePlace[]>([])
   const [banners, setBanners] = useState<Banner[]>([])
   const [fare, setFare] = useState<FareCalculation | null>(null)
+  // Distancia de la ruta (km) para el estimado por vehículo (migración 146).
+  // routeSource = 'route' solo cuando hay red vial (es cuando se cobra extra).
+  const [routeKm, setRouteKm] = useState<number | null>(null)
+  const [routeSource, setRouteSource] = useState<RouteDistance['source'] | null>(null)
   const [couponCode, setCouponCode] = useState('')
   const [hasActiveCoupons, setHasActiveCoupons] = useState(false)
   const [couponFeedback, setCouponFeedback] = useState<{ ok: boolean; message: string } | null>(null)
@@ -1128,12 +1139,26 @@ export function ClientHome() {
     return eff !== undefined ? eff : legacyBarrioSurcharge(originBarrio, cat)
   }
 
-  // Total estimado (tarifa base + extra del barrio) para validar el cupón en vivo
+  // Extra por distancia para una categoría (migración 144).
+  // Solo se cobra con ruta real: sin red vial el servidor no cobra extra,
+  // así que aquí tampoco se muestra.
+  const getDistanceExtraForCategory = (cat: VehicleCategory): number => {
+    if (routeSource !== 'route') return 0
+    return distanceExtraUsd(routeKm, cat.included_km, cat.price_per_km_usd)
+  }
+
+  // Total estimado (tarifa base + extra del barrio + extra por distancia)
+  // para validar el cupón en vivo igual que el servidor
   const estimateTotalForCoupon = (): number => {
     const cat = categories.find((c) => c.name === selectedCategory)
     const barrio = barrios.find((b) => b.id === destBarrioId)
     if (!cat || !barrio) return 0
-    return cat.base_fare_usd + getOriginExtraForCategory(cat.name) + getExtraForCategory(barrio, cat.name)
+    return (
+      cat.base_fare_usd +
+      getOriginExtraForCategory(cat.name) +
+      getExtraForCategory(barrio, cat.name) +
+      getDistanceExtraForCategory(cat)
+    )
   }
 
   // Validación del cupón en vivo (con retardo) mientras el cliente escribe
@@ -1164,7 +1189,60 @@ export function ClientHome() {
     }, 500)
     return () => clearTimeout(t)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [couponCode, user?.id, destBarrioId, selectedCategory, barrioExtras, originBarrioExtras, originBarrio?.id])
+  }, [couponCode, user?.id, destBarrioId, selectedCategory, barrioExtras, originBarrioExtras, originBarrio?.id, routeKm, routeSource])
+
+  // Punto de destino efectivo para la distancia: el pin exacto si existe, si
+  // no el punto de referencia del barrio (misma regla que calculate_fare).
+  const routeDestPoint = destPin ?? (() => {
+    const b = barrios.find((x) => x.id === destBarrioId)
+    return b?.lat && b?.lng ? { lat: Number(b.lat), lng: Number(b.lng) } : null
+  })()
+
+  // Distancia de la ruta (km) para el estimado por tarjeta de vehículo.
+  // 1 llamada por destino (RPC get_route_distance, cacheada en memoria).
+  // El precio real SIEMPRE lo calcula calculate_fare al cotizar / pedir.
+  useEffect(() => {
+    let cancelled = false
+
+    if (!origin || !routeDestPoint) {
+      setRouteKm(null)
+      setRouteSource(null)
+      return
+    }
+
+    const key = [
+      origin.lat.toFixed(5),
+      origin.lng.toFixed(5),
+      routeDestPoint.lat.toFixed(5),
+      routeDestPoint.lng.toFixed(5)
+    ].join('|')
+
+    const cached = routeCache.get(key)
+    if (cached && Date.now() - cached.ts < ROUTE_TTL_MS) {
+      setRouteKm(cached.data.distance_km)
+      setRouteSource(cached.data.source)
+      return
+    }
+
+    void (async () => {
+      const { data, error } = await supabase.rpc('get_route_distance', {
+        p_origin_lat: origin.lat,
+        p_origin_lng: origin.lng,
+        p_dest_lat: routeDestPoint.lat,
+        p_dest_lng: routeDestPoint.lng
+      })
+      if (cancelled || error || !data) return
+
+      const res = data as RouteDistance
+      if (routeCache.size > 100) routeCache.clear()
+      routeCache.set(key, { ts: Date.now(), data: res })
+      setRouteKm(res.distance_km)
+      setRouteSource(res.source)
+    })()
+
+    return () => { cancelled = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [origin?.lat, origin?.lng, routeDestPoint?.lat, routeDestPoint?.lng])
 
   // Disponibilidad real por categoría (polling barato: 1 request/min,
   // solo con la pestaña visible y sin viaje activo)
@@ -1672,7 +1750,8 @@ export function ClientHome() {
               const originExtra = getOriginExtraForCategory(cat.name)
               const destExtra = getExtraForCategory(barrios.find((b) => b.id === destBarrioId), cat.name)
               const sectorExtra = originExtra + destExtra
-              const estimated = cat.base_fare_usd + sectorExtra
+              const distanceExtra = getDistanceExtraForCategory(cat)
+              const estimated = cat.base_fare_usd + sectorExtra + distanceExtra
               return (
                 <button
                   key={cat.id}
@@ -1719,6 +1798,14 @@ export function ClientHome() {
                       +{fmt(sectorExtra)} sector
                     </span>
                   )}
+                  {!noDisponible && distanceExtra > 0 && (
+                    <span
+                      className="mt-1 inline-block rounded-full bg-accent-50 border border-accent-200 px-1.5 py-0.5 text-[10px] font-semibold text-accent-700"
+                      title={`Ruta de ${fmtKm(routeKm)} (incluye ${cat.included_km ?? 4} km)`}
+                    >
+                      +{fmt(distanceExtra)} ruta
+                    </span>
+                  )}
                 </button>
               )
             })}
@@ -1731,7 +1818,8 @@ export function ClientHome() {
             const originExtra = getOriginExtraForCategory(cat.name)
             const destBarrio = barrios.find((b) => b.id === destBarrioId)
             const destExtra = getExtraForCategory(destBarrio, cat.name)
-            const estimated = cat.base_fare_usd + originExtra + destExtra
+            const distanceExtra = getDistanceExtraForCategory(cat)
+            const estimated = cat.base_fare_usd + originExtra + destExtra + distanceExtra
             return (
               <div className="mt-3 flex items-center gap-2.5 rounded-xl border-2 border-primary-100 bg-primary-50/70 px-3 py-2.5">
                 <span className="text-2xl leading-none">{cat.icon || '🚗'}</span>
@@ -1743,6 +1831,7 @@ export function ClientHome() {
                     Base {fmt(cat.base_fare_usd)}
                     {originExtra > 0 && ` + ${fmt(originExtra)} sector origen`}
                     {destExtra > 0 && ` + ${fmt(destExtra)} ${destBarrio?.name || 'destino'}`}
+                    {distanceExtra > 0 && ` + ${fmt(distanceExtra)} recorrido (${fmtKm(routeKm)})`}
                   </p>
                 </div>
                 <div className="text-right flex-shrink-0">
@@ -2100,6 +2189,8 @@ export function ClientHome() {
                   originLabel={fare.origin_barrio_name}
                   destinationSurcharge={fare.destination_surcharge}
                   destinationLabel={fare.destination_barrio_name}
+                  distanceKm={fare.distance_km}
+                  distanceCharge={fare.distance_extra_usd}
                   discount={fare.discount}
                   couponCode={fare.coupon_code}
                   total={fare.final_fare}
