@@ -71,15 +71,23 @@ ORDER BY cf.category;
 -- 3) PRUEBA CON DATOS REALES (solo lectura) ---------------------------
 -- Con la red de Socopó cargada debe salir `source: route`. Si sale
 -- `fallback`, la red no está cargada (o el punto quedó lejos de la red).
-SELECT 'RS-065046 ruta (esperado ~5.9-6.2 km, source route)' AS caso,
-       public.get_route_distance(8.1886270, -70.8441521, 8.2257854, -70.8130116)::text AS resultado
+SELECT 'RS-543725 a La Esmeralda (Google 11.3 -> esperado 11.35, source route)' AS caso,
+       public.get_route_distance(8.2449960, -70.7977910, 8.1725552, -70.8599649)::text AS resultado
+UNION ALL
+SELECT 'RS-065046 ruta (OSRM 6.21 -> esperado ~5.96, source route)',
+       public.get_route_distance(8.1886270, -70.8441521, 8.2257854, -70.8130116)::text
 UNION ALL
 SELECT 'Centro -> Santa Rosa moto (1.8 km < 4 km => extra 0, total 1.50)',
        jsonb_build_object('km', f->>'distance_km', 'source', f->>'distance_source',
                           'extra', f->>'distance_extra_usd', 'total', f->>'total_fare')::text
 FROM (SELECT public.calculate_fare(8.2347189, -70.8182177, 8.2342820, -70.8061410, 'moto_basica') AS f) x
 UNION ALL
-SELECT 'RS-065046 moto_basica (1.50 base + 1.00 Batatuy + extra)',
+SELECT 'RS-543725 moto_basica (esperado extra 3.75)',
+       jsonb_build_object('km', f->>'distance_km', 'source', f->>'distance_source',
+                          'extra', f->>'distance_extra_usd', 'total', f->>'total_fare')::text
+FROM (SELECT public.calculate_fare(8.2449960, -70.7977910, 8.1725552, -70.8599649, 'moto_basica') AS f) x
+UNION ALL
+SELECT 'RS-065046 moto_basica (esperado extra 1.00)',
        jsonb_build_object('km', f->>'distance_km', 'source', f->>'distance_source',
                           'extra', f->>'distance_extra_usd', 'total', f->>'total_fare')::text
 FROM (SELECT public.calculate_fare(8.1886270, -70.8441521, 8.2257854, -70.8130116, 'moto_basica') AS f) x

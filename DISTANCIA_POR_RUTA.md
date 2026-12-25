@@ -81,6 +81,7 @@ Acciones nuevas: `SET_CITY_FARE`, `SET_CITY_DISTANCE_FARE`, `CITY_FARE_DIRECT_WR
 | **`DROP`+`CREATE`** de `get_city_categories` / `get_city_fare_matrix` | Cambian columnas de salida (`RETURNS TABLE`) ⇒ no se puede `CREATE OR REPLACE`; hay que re-`GRANT` (incluido `anon` en `get_city_categories`). |
 | Redondeo **hacia arriba a 0.25** | Pedido de negocio. Implementado igual en SQL (`CEIL(... / 0.25) * 0.25`) y en `src/lib/fare.ts`, con `-1e-9` para evitar saltos por coma flotante en múltiplos exactos. |
 | **Nodear la red (`pgr_nodeNetwork`)** (mig. 148) | Al importar Socopó, `pgr_createTopology` dejó el grafo en **397 componentes** (el mayor con 69 nodos): 3457 de 6765 puntos tocan otra vía a mitad, así que no se encontraba ninguna ruta y todo caía a `fallback`. Con `pgr_nodeNetwork`: 745 vías → 2906 tramos, 1823 nodos, **1 sola componente**. |
+| **Nodos virtuales (`pgr_withPointsCost`)** (mig. 149) | Encajar el punto al *nodo* más cercano falla cuando la vía es un tramo largo sin cruces: el destino de La Esmeralda cae a 127 m de la Carretera Nacional (un solo tramo de 30,6 km) pero su nodo más cercano estaba a **1.896 m** → la ruta se cortaba antes (9,02 km en vez de 11,35 km; Google Maps: 11,3). Con nodos virtuales se proyecta el punto sobre la vía (`ST_LineLocatePoint` → fracción) y se cobra el tramo exacto. En `pgr_withPointsCost` los pids de puntos van en **negativo** (`-1, -2`) y `side` es `'b'::char`. |
 
 ---
 
@@ -92,9 +93,11 @@ Acciones nuevas: `SET_CITY_FARE`, `SET_CITY_DISTANCE_FARE`, `CITY_FARE_DIRECT_WR
   - Todos los barrios activos quedan a <500 m de la red (ninguno en fallback).
   - `included_km = 4` en todas las categorías y `price_per_km_usd = 0.50` en `moto_basica`
     (seed de la migración 144) → **el extra ya se está cobrando** en `moto_basica`.
-  - Validación con el viaje real `RS-065046` (recta 5.35 km): ruta **5.89 km** (`route`) →
-    `1.50 base + 1.00 recargo Batatuy + 1.00 extra = 3.50`.
+  - Validación con el viaje real `RS-065046` (recta 5.35 km): ruta **5.96 km** (`route`) →
+    extra **1.00** (el total es base + recargos de barrio vigentes + extra).
     (OSRM daba 6.21 km: pgRouting minimiza **distancia** y OSRM **tiempo**; la diferencia es esperable.)
+  - Validación con `RS-543725` (origen 8.244996,-70.797791 → La Esmeralda 8.1725552,-70.8599649):
+    ruta **11.35 km** (Google Maps: 11.3) → extra **3.75**.
 - **Mérida**: existe la zona pero tiene **0 barrios, 0 tarifas propias y 0 viajes**; no
   hay red vial. El panel de `CityFares` avisa en rojo y el botón de guardar km/precio queda
   deshabilitado.
@@ -180,10 +183,18 @@ sintético; `calculate_fare` 1.50 + 0.50 = 2.00; auditoría 1 fila con usuario; 
 faltante; `npm run build` OK.
 
 Import real de Socopó (25/12/2026): 745 vías → 2906 tramos nodeados / 1823 nodos / 1
-componente conexa; `RS-065046` = 5.89 km `route` → `calculate_fare` **3.50**; viaje corto
-(Centro→Santa Rosa 1.79 km) → extra 0; `carro` → extra 0 (0 $/km); Centro→Bum Bum 8.22 km
-→ extra 2.25 (total 6.75); `admin_set_city_distance_fare` guarda y audita; validación de
-rango (150 km) devuelve error.
+componente conexa; `admin_set_city_distance_fare` guarda y audita; validación de rango
+(150 km) devuelve error.
+
+Corrección con nodos virtuales (migración 149, 25/12/2026): `RS-543725` (origen
+8.244996,-70.797791 → La Esmeralda 8.1725552,-70.8599649) pasa de 9.02 a **11.35 km**
+(Google Maps: 11.3) → extra **3.75** (total 5.25 con base 1.50 y sin recargos de barrio);
+`RS-065046` → **5.96 km** (extra 1.00); dos puntos sobre el mismo tramo largo (carretera de
+30 km) → 0.46 km `route`; punto justo sobre un vértice → `route`; Centro→Santa Rosa
+1.83 km → extra 0; `carro` → extra 0 (0 $/km).
+
+Nota: los **totales** dependen de los recargos de barrio vigentes (se cambian desde el
+panel y varían); las distancias y el extra no.
 
 ---
 
