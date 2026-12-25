@@ -183,6 +183,8 @@ export function ClientHome() {
   const destAddressRef = useRef<HTMLTextAreaElement>(null)
   // Caché de sectores por ciudad: al reabrir el panel no se repite la consulta
   const barriosCache = useRef<Record<string, Barrio[]>>({})
+  // Última petición de categorías (evita que una respuesta vieja pise la nueva)
+  const categoriesReqRef = useRef(0)
   // El borrador del invitado se restaura UNA sola vez (al volver del login)
   const draftRestored = useRef(false)
   const { user } = useAuth()
@@ -198,9 +200,13 @@ export function ClientHome() {
     }
   }, [sheetBarrioId])
 
-  // Catálogo público (no depende de la sesión): una sola vez al montar
+  // Catálogo público (no depende de la sesión): una sola vez al montar.
+  // OJO: las categorías NO se cargan aquí; las carga el efecto de ciudad
+  // (abajo), que también corre al montar. Antes se pedían dos veces (una
+  // sin ciudad, leyendo vehicle_categories sin la config de distancia) y la
+  // respuesta más lenta pisaba a la otra: el estimado se quedaba sin el
+  // extra por recorrido.
   useEffect(() => {
-    loadCategories()
     loadBanners()
     loadPaymentMethods()
     loadCoupons()
@@ -398,10 +404,15 @@ export function ClientHome() {
   }
 
   const loadCategories = async (zoneId?: string | null) => {
-    // Precio base por ciudad: si hay ciudad, usa el precio efectivo de esa
-    // ciudad (con respaldo al global si no tiene override).
+    // Solo la última petición puede escribir el estado: si se dispara otra
+    // (p. ej. al cambiar de ciudad) se descarta la respuesta vieja.
+    const reqId = ++categoriesReqRef.current
+
+    // Precio base, km incluidos y $/km de la ciudad (RPC). Si no hay ciudad
+    // o la RPC falla, se usa la tabla global (sin config de distancia).
     if (zoneId) {
       const { data, error } = await supabase.rpc('get_city_categories', { p_zone_id: zoneId })
+      if (reqId !== categoriesReqRef.current) return
       if (!error && data) {
         setCategories(data as VehicleCategory[])
         return
@@ -413,7 +424,7 @@ export function ClientHome() {
       .eq('is_active', true)
       .order('base_fare_usd')
 
-    if (!error && data) {
+    if (reqId === categoriesReqRef.current && !error && data) {
       setCategories(data as VehicleCategory[])
     }
   }
